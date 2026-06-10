@@ -25,6 +25,15 @@ typedef struct VrTrackerPose {
 	float qw, qx, qy, qz;
 } VrTrackerPose;
 
+// The upstream devices the VR runtime reports back (read by HmdSource, emitted
+// as /vr OSC through VrOscSink).  Neutral: no OpenVR device index lives here.
+typedef enum VrDeviceRole {
+	VR_ROLE_HMD = 0,
+	VR_ROLE_LEFT_HAND,
+	VR_ROLE_RIGHT_HAND,
+	VR_NUM_ROLES
+} VrDeviceRole;
+
 #ifdef __cplusplus
 }
 #endif
