@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and release (e.g. v0.4.0)
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: sinew-vr-bridge-windows-x64.zip
+          - os: macos-latest
+            asset: sinew-vr-bridge-macos.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Stage assets
+        shell: bash
+        run: |
+          mkdir -p pkg
+          # Reader tools always build (Win + mac). driver_sinew.dll is Windows-only
+          # and lands in its own bin/win64 dir with the vrdrivermanifest beside it.
+          for t in hmd_reader vr_devices; do
+            f=$(find build -maxdepth 3 -name "$t" -o -maxdepth 3 -name "$t.exe" | head -n1)
+            [ -n "$f" ] && cp "$f" pkg/ || echo "note: $t not found"
+          done
+          if [ -f build/driver_sinew/bin/win64/driver_sinew.dll ]; then
+            cp build/driver_sinew/bin/win64/driver_sinew.dll pkg/
+            cp build/driver_sinew/driver.vrdrivermanifest pkg/ 2>/dev/null || true
+          fi
+          ls -la pkg
+          ( cd pkg && cmake -E tar cf "../${{ matrix.asset }}" --format=zip . )
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: ${{ matrix.asset }}
+          fail_on_unmatched_files: true
