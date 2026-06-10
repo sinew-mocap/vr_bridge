@@ -1,7 +1,8 @@
 # vr_bridge/ — the VR PoseSink hexagon (presents body poses to SteamVR as Vive
 # trackers, and reads the HMD/hand poses back out as OSC).
 #   core/      neutral tracked-device domain (tracker table, 6DOF pose, /vr OSC)
-#   ports/     the device-sink + hmd-source ports (how it changes the world)
+#   ports/     two source/sink pipes: pose-source -> device-sink (body -> VR) and
+#              hmd-source -> vr-osc-sink (VR -> /vr OSC) — how it changes the world
 #   adapters/  the OpenVR-specific code (driver_sinew, hmd_reader, vr_devices, the
 #              openvr_api stub loader)
 #   thirdparty/ openvr (auto-fetched; license)
@@ -34,7 +35,7 @@ set(_reader_inc
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters/compat"  # dlfcn.h shim (must precede system)
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters"         # openvr_min.h
     "${CMAKE_CURRENT_SOURCE_DIR}/core"             # vr_trackers.h (neutral domain)
-    "${CMAKE_CURRENT_SOURCE_DIR}/ports"            # the device-sink / hmd-source ports
+    "${CMAKE_CURRENT_SOURCE_DIR}/ports"            # pose-source/device-sink + hmd-source/vr-osc-sink
     "${CMAKE_CURRENT_SOURCE_DIR}/..")              # "vr_bridge/adapters/gen/openvr_api_stubs.h"
 
 add_executable(hmd_reader adapters/hmd_reader.cpp adapters/gen/openvr_api_stubs.cc)
