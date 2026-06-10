@@ -1,0 +1,12 @@
+# Flat C exports of openvr_api.dll to bind via generate_stubs.py.
+# Extracted from ValveSoftware/openvr headers/openvr_capi.h (the S_API VR_*
+# functions). One C-style signature per line; enums passed as int, opaque
+# interface handles as intptr_t. The interface objects (IVRSystem, ...) are
+# obtained from VR_GetGenericInterface as FnTable structs, not stubbed here.
+intptr_t VR_InitInternal(int *peError, int eType);
+void VR_ShutdownInternal(void);
+bool VR_IsHmdPresent(void);
+intptr_t VR_GetGenericInterface(const char *pchInterfaceVersion, int *peError);
+bool VR_IsRuntimeInstalled(void);
+const char *VR_GetVRInitErrorAsSymbol(int error);
+const char *VR_GetVRInitErrorAsEnglishDescription(int error);

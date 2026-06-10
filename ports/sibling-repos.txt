@@ -1,0 +1,5 @@
+# vr_bridge/ports — sibling repos to clone side-by-side in ~/.
+#
+# build (link): none — self-contained (owns vr_trackers + vendors openvr).
+# network (OSC out): /vr/* on UDP 39541            -> viewer
+#         (in):      6DOF datagrams on UDP 39542    <- viewer (driver_sinew presents them to SteamVR)
