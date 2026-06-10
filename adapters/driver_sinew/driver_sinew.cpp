@@ -15,7 +15,9 @@
 
 #include <openvr_driver.h>
 
-#include "vr_trackers.h"  // vr_bridge/core: the neutral tracker table + 6DOF + port
+#include "vr_trackers.h"        // vr_bridge/core: the neutral tracker table + 6DOF + port
+#include "pose_source.h"        // VrPoseSource — the inbound 6DOF body-pose port
+#include "tracked_device_sink.h"  // TrackedDeviceSink — the present-to-SteamVR port
 
 #include <atomic>
 #include <cstring>
@@ -47,12 +49,12 @@ struct PoseSlot {
 };
 static PoseSlot g_slots[NUM_TRACKERS];
 
-static DriverPose_t makePose(const PoseSlot &s) {
+static DriverPose_t makePose(const VrTrackerPose &s, bool valid) {
 	DriverPose_t p = {0};
 	p.poseTimeOffset = 0;
 	p.qWorldFromDriverRotation = {1, 0, 0, 0};
 	p.qDriverFromHeadRotation = {1, 0, 0, 0};
-	if (!s.valid.load()) {
+	if (!valid) {
 		p.poseIsValid = false;
 		p.deviceIsConnected = true;
 		p.result = TrackingResult_Running_OutOfRange;
@@ -66,6 +68,52 @@ static DriverPose_t makePose(const PoseSlot &s) {
 	p.deviceIsConnected = true;
 	p.result = TrackingResult_Running_OK;
 	return p;
+}
+
+// The PoseSlot doubles always hold exact float values (set from the wire floats),
+// so this conversion to the neutral VrTrackerPose is lossless.
+static VrTrackerPose slotToPose(const PoseSlot &s) {
+	VrTrackerPose v;
+	v.px = (float)s.px;
+	v.py = (float)s.py;
+	v.pz = (float)s.pz;
+	v.qw = (float)s.qw;
+	v.qx = (float)s.qx;
+	v.qy = (float)s.qy;
+	v.qz = (float)s.qz;
+	return v;
+}
+
+// ── VrPoseSource adapter: the inbound 6DOF body-pose UDP socket ──────────────
+// Pulls one datagram (jointIndex + 7 floats) off SINEW_VR_PORT and yields it as
+// a neutral (joint, VrTrackerPose).  The producer (viewer) is the upstream.
+struct UdpPoseSourceCtx {
+	SOCKET sock;
+};
+static int udp_pose_next(void *ctx, int *joint, VrTrackerPose *out) {
+#pragma pack(push, 1)
+	struct Msg {
+		uint8_t idx;
+		float px, py, pz, qw, qx, qy, qz;
+	};
+#pragma pack(pop)
+	UdpPoseSourceCtx *c = (UdpPoseSourceCtx *)ctx;
+	Msg m;
+	int n = recv(c->sock, (char *)&m, sizeof(m), 0);
+	if (n == (int)sizeof(m) && m.idx < NUM_TRACKERS) {
+		*joint = m.idx;
+		out->px = m.px;
+		out->py = m.py;
+		out->pz = m.pz;
+		out->qw = m.qw;
+		out->qx = m.qx;
+		out->qy = m.qy;
+		out->qz = m.qz;
+		return 1;
+	}
+	return 0;  // timeout (SO_RCVTIMEO) or short read — no pose this tick
+}
+static void udp_pose_close(void *) {
 }
 
 // ── One tracked device = one sinew joint, looking like a Vive 3.0 tracker ────
@@ -115,7 +163,7 @@ class SinewTracker : public ITrackedDeviceServerDriver {
 			buf[0] = 0;
 	}
 	DriverPose_t GetPose() override {
-		return makePose(g_slots[m_idx]);
+		return makePose(slotToPose(g_slots[m_idx]), g_slots[m_idx].valid.load());
 	}
 
 	uint32_t objectId() const {
@@ -130,6 +178,24 @@ class SinewTracker : public ITrackedDeviceServerDriver {
 	uint32_t m_objectId = k_unTrackedDeviceIndexInvalid;
 	std::string m_serial;
 };
+
+// ── TrackedDeviceSink adapter: present a joint's 6DOF pose to SteamVR ────────
+// Converts the neutral VrTrackerPose to an OpenVR DriverPose_t and pushes it
+// through VRServerDriverHost.  Invalid/unactivated joints are skipped.
+struct OpenVrSinkCtx {
+	SinewTracker *const *trackers;
+};
+static void openvr_sink_update(void *ctx, int joint, const VrTrackerPose *pose, int valid) {
+	OpenVrSinkCtx *c = (OpenVrSinkCtx *)ctx;
+	SinewTracker *t = c->trackers[joint];
+	if (!t || t->objectId() == k_unTrackedDeviceIndexInvalid) {
+		return;
+	}
+	DriverPose_t p = makePose(*pose, valid != 0);
+	VRServerDriverHost()->TrackedDevicePoseUpdated(t->objectId(), p, sizeof(DriverPose_t));
+}
+static void openvr_sink_close(void *) {
+}
 
 // ── Provider: creates the trackers, runs the UDP pose listener ───────────────
 class SinewProvider : public IServerTrackedDeviceProvider {
@@ -159,12 +225,11 @@ class SinewProvider : public IServerTrackedDeviceProvider {
 		return k_InterfaceVersions;
 	}
 	void RunFrame() override {
+		OpenVrSinkCtx sinkctx{m_trackers};
+		TrackedDeviceSink sink{&sinkctx, openvr_sink_update, openvr_sink_close};
 		for (int i = 0; i < NUM_TRACKERS; ++i) {
-			if (m_trackers[i] && m_trackers[i]->objectId() != k_unTrackedDeviceIndexInvalid) {
-				DriverPose_t p = makePose(g_slots[i]);
-				VRServerDriverHost()->TrackedDevicePoseUpdated(m_trackers[i]->objectId(), p,
-				                                               sizeof(DriverPose_t));
-			}
+			VrTrackerPose vp = slotToPose(g_slots[i]);
+			sink.update(sink.ctx, i, &vp, g_slots[i].valid.load() ? 1 : 0);
 		}
 	}
 	bool ShouldBlockStandbyMode() override {
@@ -187,27 +252,26 @@ class SinewProvider : public IServerTrackedDeviceProvider {
 		bind(s, (sockaddr *)&a, sizeof(a));
 		DWORD tv = 200;
 		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-#pragma pack(push, 1)
-		struct Msg {
-			uint8_t idx;
-			float px, py, pz, qw, qx, qy, qz;
-		};
-#pragma pack(pop)
-		Msg m;
+
+		// Pull body poses through the VrPoseSource port and latch them per joint.
+		UdpPoseSourceCtx srcctx{s};
+		VrPoseSource src{&srcctx, udp_pose_next, udp_pose_close};
+		int joint = 0;
+		VrTrackerPose pose;
 		while (m_run) {
-			int n = recv(s, (char *)&m, sizeof(m), 0);
-			if (n == (int)sizeof(m) && m.idx < NUM_TRACKERS) {
-				PoseSlot &slot = g_slots[m.idx];
-				slot.px = m.px;
-				slot.py = m.py;
-				slot.pz = m.pz;
-				slot.qw = m.qw;
-				slot.qx = m.qx;
-				slot.qy = m.qy;
-				slot.qz = m.qz;
+			if (src.next(src.ctx, &joint, &pose) == 1) {
+				PoseSlot &slot = g_slots[joint];
+				slot.px = pose.px;
+				slot.py = pose.py;
+				slot.pz = pose.pz;
+				slot.qw = pose.qw;
+				slot.qx = pose.qx;
+				slot.qy = pose.qy;
+				slot.qz = pose.qz;
 				slot.valid.store(true);
 			}
 		}
+		src.close(src.ctx);
 		closesocket(s);
 		WSACleanup();
 	}

@@ -23,10 +23,12 @@ intptr_t VR_GetGenericInterface(const char *pchInterfaceVersion, EVRInitError *p
 const char *VR_GetVRInitErrorAsEnglishDescription(EVRInitError error);
 }
 
+#include "hmd_source.h"   // HmdSource — read HMD + controller poses from the runtime
+#include "vr_osc_sink.h"  // VrOscSink — emit those poses as /vr OSC
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <functional>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -111,6 +113,103 @@ static bool load_openvr_api() {
 	return vr_bridge_gen::InitializeStubs(m);
 }
 
+// ── HmdSource adapter: HMD + controller poses from IVRSystem ─────────────────
+// Yields, per tick, the valid HMD then left/right controller poses as neutral
+// (role, VrTrackerPose).  The full pose snapshot is refreshed when the cursor is
+// at the HMD; the /vr/device diagnostic below reuses it.
+struct HmdSourceCtx {
+	VR_IVRSystem_FnTable *sys;
+	TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount];
+	int cursor;  // 0=HMD, 1=left, 2=right, 3=done (then resets)
+};
+static int hmd_src_next(void *ctx, VrDeviceRole *role, VrTrackerPose *out) {
+	HmdSourceCtx *c = (HmdSourceCtx *)ctx;
+	while (c->cursor < 3) {
+		if (c->cursor == 0) {
+			c->sys->GetDeviceToAbsoluteTrackingPose(
+			    ETrackingUniverseOrigin_TrackingUniverseStanding, 0.0f, c->poses,
+			    k_unMaxTrackedDeviceCount);
+		}
+		TrackedDeviceIndex_t idx;
+		VrDeviceRole r;
+		if (c->cursor == 0) {
+			idx = k_unTrackedDeviceIndex_Hmd;
+			r = VR_ROLE_HMD;
+		} else if (c->cursor == 1) {
+			idx = c->sys->GetTrackedDeviceIndexForControllerRole(
+			    ETrackedControllerRole_TrackedControllerRole_LeftHand);
+			r = VR_ROLE_LEFT_HAND;
+		} else {
+			idx = c->sys->GetTrackedDeviceIndexForControllerRole(
+			    ETrackedControllerRole_TrackedControllerRole_RightHand);
+			r = VR_ROLE_RIGHT_HAND;
+		}
+		c->cursor++;
+		if (idx == k_unTrackedDeviceIndexInvalid || !c->poses[idx].bPoseIsValid) {
+			continue;
+		}
+		const HmdMatrix34_t &m = c->poses[idx].mDeviceToAbsoluteTracking;
+		float q[4];
+		mat_to_quat(m, q);
+		out->px = m.m[0][3];
+		out->py = m.m[1][3];
+		out->pz = m.m[2][3];
+		out->qw = q[0];
+		out->qx = q[1];
+		out->qy = q[2];
+		out->qz = q[3];
+		*role = r;
+		return 1;
+	}
+	c->cursor = 0;  // reset for the next tick
+	return 0;
+}
+static void hmd_src_close(void *) {
+}
+
+// ── VrOscSink adapter: emit a role's 6DOF pose as /vr OSC ────────────────────
+struct VrOscSinkCtx {
+#ifdef _WIN32
+	SOCKET sock;
+	sockaddr_in dst;
+#endif
+};
+static const char *roleAddr(VrDeviceRole role) {
+	switch (role) {
+		case VR_ROLE_HMD:
+			return "/vr/hmd";
+		case VR_ROLE_LEFT_HAND:
+			return "/vr/hand/left";
+		case VR_ROLE_RIGHT_HAND:
+			return "/vr/hand/right";
+		default:
+			return "/vr/unknown";
+	}
+}
+static void vr_osc_send(void *ctx, VrDeviceRole role, const VrTrackerPose *pose, int valid) {
+	if (!valid) {
+		return;
+	}
+	std::vector<uint8_t> b;
+	osc_str(b, roleAddr(role));
+	osc_str(b, ",fffffff");
+	osc_f32(b, pose->px);
+	osc_f32(b, pose->py);
+	osc_f32(b, pose->pz);
+	osc_f32(b, pose->qw);
+	osc_f32(b, pose->qx);
+	osc_f32(b, pose->qy);
+	osc_f32(b, pose->qz);
+#ifdef _WIN32
+	VrOscSinkCtx *c = (VrOscSinkCtx *)ctx;
+	sendto(c->sock, (const char *)b.data(), (int)b.size(), 0, (sockaddr *)&c->dst, sizeof(c->dst));
+#else
+	(void)ctx;
+#endif
+}
+static void vr_osc_close(void *) {
+}
+
 int main(int argc, char **argv) {
 	int port = (argc > 1) ? atoi(argv[1]) : 39541;
 
@@ -149,49 +248,33 @@ int main(int argc, char **argv) {
 	std::fprintf(stderr, "hmd_reader: streaming /vr/hmd + /vr/hand/{left,right} to 127.0.0.1:%d\n",
 	             port);
 
-	std::function<void(const char *, const TrackedDevicePose_t &)> send_pose =
-	    [&](const char *addr, const TrackedDevicePose_t &pose) {
-		    if (!pose.bPoseIsValid) {
-			    return;
-		    }
-		    const HmdMatrix34_t &m = pose.mDeviceToAbsoluteTracking;
-		    float q[4];
-		    mat_to_quat(m, q);
-		    std::vector<uint8_t> b;
-		    osc_str(b, addr);
-		    osc_str(b, ",fffffff");
-		    osc_f32(b, m.m[0][3]);  // x
-		    osc_f32(b, m.m[1][3]);  // y (height)
-		    osc_f32(b, m.m[2][3]);  // z
-		    osc_f32(b, q[0]);
-		    osc_f32(b, q[1]);
-		    osc_f32(b, q[2]);
-		    osc_f32(b, q[3]);
-#ifdef _WIN32
-		    sendto(sock, (const char *)b.data(), (int)b.size(), 0, (sockaddr *)&dst, sizeof(dst));
-#endif
-	    };
+	// Read side: HMD + hands through the HmdSource port.  Write side: /vr OSC
+	// through the VrOscSink port.
+	HmdSourceCtx srcctx;
+	srcctx.sys = sys;
+	srcctx.cursor = 0;
+	HmdSource src{&srcctx, hmd_src_next, hmd_src_close};
 
-	TrackedDevicePose_t poses[k_unMaxTrackedDeviceCount];
+	VrOscSinkCtx sinkctx;
+#ifdef _WIN32
+	sinkctx.sock = sock;
+	sinkctx.dst = dst;
+#endif
+	VrOscSink sink{&sinkctx, vr_osc_send, vr_osc_close};
+
 	for (;;) {
-		sys->GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin_TrackingUniverseStanding, 0.0f,
-		                                     poses, k_unMaxTrackedDeviceCount);
-		send_pose("/vr/hmd", poses[k_unTrackedDeviceIndex_Hmd]);
-		// Hands = the VR controllers (Quest/Index/Vive wands), by role.
-		TrackedDeviceIndex_t l = sys->GetTrackedDeviceIndexForControllerRole(
-		    ETrackedControllerRole_TrackedControllerRole_LeftHand);
-		TrackedDeviceIndex_t r = sys->GetTrackedDeviceIndexForControllerRole(
-		    ETrackedControllerRole_TrackedControllerRole_RightHand);
-		if (l != k_unTrackedDeviceIndexInvalid) {
-			send_pose("/vr/hand/left", poses[l]);
+		VrDeviceRole role;
+		VrTrackerPose pose;
+		while (src.next(src.ctx, &role, &pose) == 1) {
+			sink.send(sink.ctx, role, &pose, 1);
 		}
-		if (r != k_unTrackedDeviceIndexInvalid) {
-			send_pose("/vr/hand/right", poses[r]);
-		}
-		// All connected devices (HMD, controllers, trackers, base stations) so
-		// the viz can draw the whole rig: /vr/device ,iifffffff = idx, class, pose.
+
+		// /vr/device — whole-rig diagnostic firehose (idx, class, pose for every
+		// connected device).  Deliberately adapter-internal: the neutral role-based
+		// VrOscSink models HMD + hands; per-device index/class is a debug side
+		// channel outside that contract.  Reuses the source's pose snapshot.
 		for (uint32_t i = 0; i < k_unMaxTrackedDeviceCount; ++i) {
-			if (!sys->IsTrackedDeviceConnected(i) || !poses[i].bPoseIsValid) {
+			if (!sys->IsTrackedDeviceConnected(i) || !srcctx.poses[i].bPoseIsValid) {
 				continue;
 			}
 			int cls = sys->GetTrackedDeviceClass(i);
@@ -202,7 +285,7 @@ int main(int argc, char **argv) {
 			if (strncmp(serial, "sinew_", 6) == 0) {
 				continue;
 			}
-			const HmdMatrix34_t &m = poses[i].mDeviceToAbsoluteTracking;
+			const HmdMatrix34_t &m = srcctx.poses[i].mDeviceToAbsoluteTracking;
 			float q[4];
 			mat_to_quat(m, q);
 			std::vector<uint8_t> b;

@@ -4,7 +4,8 @@
 // HmdSource — a DRIVEN (secondary) port of the vr_bridge hexagon: a source of the
 // HMD + controller 6DOF poses read back from the VR runtime.  It pairs with
 // VrOscSink — the source reads the devices, the sink emits them as /vr OSC.
-// Adapter (vr_bridge cluster): hmd_reader / vr_devices over openvr_api.dll.
+// Adapter (vr_bridge cluster): hmd_reader over openvr_api.dll.  (vr_devices is a
+// standalone device-table diagnostic CLI, not an implementation of this port.)
 // (Declared now; wired load-bearing in the ports step.)
 #pragma once
 #include "vr_trackers.h"
