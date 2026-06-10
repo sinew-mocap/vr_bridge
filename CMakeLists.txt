@@ -57,7 +57,7 @@ if(NOT EXISTS "${OPENVR_HEADERS}/openvr_driver.h" AND WIN32)
     execute_process(COMMAND powershell -NoProfile -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/adapters/fetch_openvr_headers.ps1")
 endif()
-if(EXISTS "${OPENVR_HEADERS}/openvr_driver.h")
+if(WIN32 AND EXISTS "${OPENVR_HEADERS}/openvr_driver.h")  # vrserver DLL (winsock2/win64) — Windows only
     add_library(driver_sinew SHARED adapters/driver_sinew/driver_sinew.cpp)
     target_include_directories(driver_sinew PRIVATE "${OPENVR_HEADERS}")
     target_link_libraries(driver_sinew PRIVATE vr_bridge_core)  # the neutral core (tracker table, port)
